@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Mapa de concentración de NO2</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/leaflet.heat@0.2.0/dist/leaflet-heat.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script src="../datos/ValoresNO2.js"></script>
+
+<style>
+body {
+  padding: 0;
+  margin: 0;
+  font-family: Arial, sans-serif;
+}
+html, body, #map {
+  height: 100%;
+}
+
+/* ---------- PANEL DERECHO ---------- */
+#panel {
+  position: fixed;
+  top: 0;
+  right: 0;
+  width: 340px;
+  max-width: 90%;
+  height: 100%;
+  background: #fff;
+  box-shadow: -2px 0 8px rgba(0,0,0,0.3);
+  z-index: 1000;
+  padding: 16px;
+  box-sizing: border-box;
+  overflow-y: auto;
+  transform: translateX(100%);
+  transition: transform 0.25s ease;
+}
+#panel.abierto {
+  transform: translateX(0);
+}
+#panel h2 {
+  margin: 0 30px 4px 0;
+  font-size: 18px;
+}
+#panel .sub {
+  color: #666;
+  font-size: 13px;
+  margin-bottom: 12px;
+}
+#panel .stats {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+#panel .stat {
+  flex: 1;
+  background: #f2f2f2;
+  border-radius: 6px;
+  padding: 6px;
+  text-align: center;
+  font-size: 12px;
+}
+#panel .stat b {
+  display: block;
+  font-size: 16px;
+}
+#cerrarPanel {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  border: none;
+  background: none;
+  font-size: 22px;
+  cursor: pointer;
+}
+</style>
+</head>
+
+<body>
+
+<div id="map"></div>
+
+<div id="panel">
+  <button id="cerrarPanel" title="Cerrar">&times;</button>
+  <h2 id="panelTitulo">Estado</h2>
+  <div class="sub" id="panelSub"></div>
+  <div class="stats">
+    <div class="stat">Concentración Mínima<b id="stMin">-</b></div>
+    <div class="stat">Concentración Promedio<b id="stMed">-</b></div>
+    <div class="stat">Concentración Máxima<b id="stMax">-</b></div>
+  </div>
+  <canvas id="grafica"></canvas>
+</div>
+
+<script>
+// ---------------- MAPA ---------------- //
+const map = L.map("map").setView([40.0, -3.7], 6);
+L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  attribution: "&copy; OpenStreetMap"
+}).addTo(map);
+
+let heat = L.heatLayer(puntos, {
+  radius: 25,
+  blur: 15,
+  maxZoom: 12,
+  max: 60,
+  gradient: {
+    0.2: "blue",
+    0.4: "cyan",
+    0.6: "lime",
+    0.8: "yellow",
+    1.0: "red"
+  }
+}).addTo(map);
+
+// ---------------- ACTIVACIÓN DE POPUP ---------------- //
+map.on("click", function (e) {
+  const zoom = map.getZoom();
+  const radioMax = 40000000 / Math.pow(2, zoom);
+
+  let masCercano = null;
+  let distMin = Infinity;
+
+  for (const p of puntos) {
+    const d = map.distance(e.latlng, [p[0], p[1]]);
+    if (d < distMin) {
+      distMin = d;
+      masCercano = p;
+    }
+  }
+
+  if (masCercano && distMin <= radioMax) {
+    L.popup({ className: "popup-no2" })
+      .setLatLng([masCercano[0], masCercano[1]])
+      .setContent(
+        "<b>NO₂</b><br>" +
+        "Concentración: " + Number(masCercano[2]).toFixed(1) + " µg/m³<br>" +
+        "Lat: " + masCercano[0].toFixed(4) + "<br>" +
+        "Lon: " + masCercano[1].toFixed(4)
+      )
+      .openOn(map);
+  } else {
+    L.popup()
+      .setLatLng(e.latlng)
+      .setContent("Sin datos de NO₂ en este punto")
+      .openOn(map);
+  }
+});
+
+// ---------------- POLÍGONO DEL ESTADO / COMUNIDAD ---------------- //
+let capaPoligono = null;
+
+function quitarPoligono() {
+  if (capaPoligono) {
+    map.removeLayer(capaPoligono);
+    capaPoligono = null;
+  }
+}
+
+function dibujarPoligono(geojson) {
+  quitarPoligono();
+  capaPoligono = L.geoJSON(geojson, {
+    interactive: false,
+    style: {
+      color: "#d62828",
+      weight: 3,
+      opacity: 0.9,
+      fillColor: "#d62828",
+      fillOpacity: 0.08
+    }
+  }).addTo(map);
+}
+
+// Seleccción de estaciones dentro de una determinada región //
+function dentroDeAnillo(lat, lng, anillo) {
+  let dentro = false;
+  for (let i = 0, j = anillo.length - 1; i < anillo.length; j = i++) {
+    const xi = anillo[i][0], yi = anillo[i][1];
+    const xj = anillo[j][0], yj = anillo[j][1];
+    if (((yi > lat) !== (yj > lat)) &&
+        (lng < (xj - xi) * (lat - yi) / (yj - yi) + xi)) {
+      dentro = !dentro;
+    }
+  }
+  return dentro;
+}
+
+function dentroDePoligono(lat, lng, poligono) {
+  if (!dentroDeAnillo(lat, lng, poligono[0])) return false;
+  for (let k = 1; k < poligono.length; k++) {
+    if (dentroDeAnillo(lat, lng, poligono[k])) return false;
+  }
+  return true;
+}
+
+function dentroDeGeometria(lat, lng, geom) {
+  if (geom.type === "Polygon") {
+    return dentroDePoligono(lat, lng, geom.coordinates);
+  }
+  if (geom.type === "MultiPolygon") {
+    return geom.coordinates.some(function (poli) {
+      return dentroDePoligono(lat, lng, poli);
+    });
+  }
+  return false;
+}
+
+// ---------------- PANEL + GRÁFICA ---------------- //
+const panel = document.getElementById("panel");
+let grafica = null;
+let peticionActual = 0;
+
+// Rangos del histograma (µg/m³) y colores de las barras
+const rangos = [
+  { etiqueta: "0-10",  min: 0,  max: 10,       color: "#2a9d8f" },  // verde azulado
+  { etiqueta: "10-20", min: 10, max: 20,       color: "#8ab17d" },  // verde claro
+  { etiqueta: "20-30", min: 20, max: 30,       color: "#e9c46a" },  // amarillo
+  { etiqueta: "30-40", min: 30, max: 40,       color: "#f4a261" },  // naranja
+  { etiqueta: "40-50", min: 40, max: 50,       color: "#e76f51" },  // coral
+  { etiqueta: "50+",   min: 50, max: Infinity, color: "#9b2226" }   // rojo oscuro
+];
+
+function cerrarTodo() {
+  peticionActual++;
+  panel.classList.remove("abierto");
+  quitarPoligono();
+}
+
+map.on("popupopen", function (e) {
+  if (e.popup.options.className !== "popup-no2") return;
+  abrirPanel(e.popup.getLatLng());
+});
+
+map.on("popupclose", function (e) {
+  if (e.popup.options.className !== "popup-no2") return;
+  cerrarTodo();
+});
+
+document.getElementById("cerrarPanel").onclick = function () {
+  map.closePopup();
+  cerrarTodo();
+};
+
+async function abrirPanel(latlng) {
+  const id = ++peticionActual;
+  panel.classList.add("abierto");
+  document.getElementById("panelTitulo").textContent = "Cargando...";
+  document.getElementById("panelSub").textContent = "";
+  quitarPoligono();
+
+  // Estado o región + su polígono //
+  let nombre = "Zona cercana";
+  let geom = null;
+  let s, n, w, o;
+  try {
+    const url = "https://nominatim.openstreetmap.org/reverse?format=jsonv2" +
+      "&zoom=5&accept-language=es&polygon_geojson=1&polygon_threshold=0.001" +
+      "&lat=" + latlng.lat + "&lon=" + latlng.lng;
+    const r = await fetch(url);
+    const d = await r.json();
+    if (d.boundingbox) {
+      s = parseFloat(d.boundingbox[0]);
+      n = parseFloat(d.boundingbox[1]);
+      w = parseFloat(d.boundingbox[2]);
+      o = parseFloat(d.boundingbox[3]);
+      nombre = d.name || (d.address && (d.address.state || d.address.region)) || nombre;
+    }
+    if (d.geojson && (d.geojson.type === "Polygon" || d.geojson.type === "MultiPolygon")) {
+      geom = d.geojson;
+    }
+  } catch (err) {
+    console.warn("Nominatim falló, se usa un área de respaldo", err);
+  }
+
+  if (id !== peticionActual) return;
+
+  // Dibujar el polígono
+  if (geom) dibujarPoligono(geom);
+
+  // Respaldo si no hubo respuesta
+  if (s === undefined) {
+    s = latlng.lat - 1.5; n = latlng.lat + 1.5;
+    w = latlng.lng - 1.5; o = latlng.lng + 1.5;
+  }
+
+  // Filtrar puntos dentro del polígono
+  const valores = [];
+  for (const p of puntos) {
+    if (p[0] < s || p[0] > n || p[1] < w || p[1] > o) continue;
+    if (geom && !dentroDeGeometria(p[0], p[1], geom)) continue;
+    valores.push(Number(p[2]));
+  }
+
+  // 4) Estadísticas
+  document.getElementById("panelTitulo").textContent = nombre;
+  document.getElementById("panelSub").textContent =
+    valores.length + " puntos de medición · NO₂ en µg/m³";
+
+  if (valores.length === 0) {
+    document.getElementById("stMin").textContent = "-";
+    document.getElementById("stMed").textContent = "-";
+    document.getElementById("stMax").textContent = "-";
+    if (grafica) { grafica.destroy(); grafica = null; }
+    return;
+  }
+
+  let suma = 0, vmin = Infinity, vmax = -Infinity;
+  for (const v of valores) {
+    suma += v;
+    if (v < vmin) vmin = v;
+    if (v > vmax) vmax = v;
+  }
+  document.getElementById("stMin").textContent = vmin.toFixed(1);
+  document.getElementById("stMed").textContent = (suma / valores.length).toFixed(1);
+  document.getElementById("stMax").textContent = vmax.toFixed(1);
+
+  // Histograma por rangos
+  const conteo = rangos.map(function (r) {
+    return valores.filter(function (v) { return v >= r.min && v < r.max; }).length;
+  });
+
+  if (grafica) grafica.destroy();
+  grafica = new Chart(document.getElementById("grafica"), {
+    type: "bar",
+    data: {
+      labels: rangos.map(function (r) { return r.etiqueta; }),
+      datasets: [{
+        label: "Nº de puntos",
+        data: conteo,
+        backgroundColor: rangos.map(function (r) { return r.color; }),
+        borderColor: "#333",
+        borderWidth: 1
+      }]
+    },
+    options: {
+      responsive: true,
+      plugins: {
+        legend: { display: false },
+        title: { display: true, text: "Distribución de NO₂ (µg/m³)" }
+      },
+      scales: {
+        x: { title: { display: true, text: "Rango de concentración" } },
+        y: { beginAtZero: true, title: { display: true, text: "Nº de puntos" } }
+      }
+    }
+  });
+}
+
+// ---------------- CONTROLES ---------------- //
+L.control.scale({ maxWidth: 100, imperial: false }).addTo(map);
+
+const botonUbicacion = L.control({ position: "topleft" });
+botonUbicacion.onAdd = function () {
+  const div = L.DomUtil.create("div", "leaflet-bar");
+  div.innerHTML = '<a href="#" title="Mi ubicación" style="font-size:18px;text-align:center;line-height:30px;width:30px;height:30px;display:block;text-decoration:none;">📍</a>';
+  div.onclick = function (e) {
+    e.preventDefault();
+    map.locate({ setView: true, maxZoom: 12, enableHighAccuracy: true });
+  };
+  return div;
+};
+botonUbicacion.addTo(map);
+
+map.on("locationfound", function (e) {
+  L.circleMarker(e.latlng, { radius: 8 }).addTo(map)
+    .bindPopup("Estás aquí").openPopup();
+});
+map.on("locationerror", function () {
+  alert("No se pudo obtener tu ubicación.");
+});
+</script>
+
+</body>
+</html>
